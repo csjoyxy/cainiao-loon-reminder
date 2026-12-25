@@ -20,7 +20,7 @@ const UA =
 const API_PDS_LIST = "mtop.cainiao.lpc.packageservice.queryPdsPackageDataList";
 const NEED_DYN_INFO = "{'needFindTemporality':true,'needAppointment':true}";
 // 2026-12-25 真机验证：淘宝 App 内嵌 H5 不走 Loon MitM，taobao:// 跳转抓不到 CK；改用 Safari HTTPS，必然经过 MitM 四域名
-const SESSION_RECOVERY_URL = "x-safari-https://h5.m.taobao.com/mlapp/olist.html";
+const SESSION_RECOVERY_URL = "https://h5.m.taobao.com/mlapp/olist.html";
 const SESSION_RECOVERY_FALLBACK_URL = "https://h5.m.taobao.com/mlapp/olist.html";
 const RETRY_MARKERS = ["TOKEN_EMPTY", "TOKEN_EXPIRED", "TOKEN_EXOIRED", "ILLEGAL_ACCESS"];
 const SESSION_EXPIRED_MARKERS = [

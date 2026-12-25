@@ -304,7 +304,7 @@ async function runTests() {
   assert.strictEqual(notifications.length, 0, "Routine CK update while active should stay silent");
 
   // 7. session_expired 通知 openUrl（淘宝 App scheme + HTTPS 兜底常量）与文案断言 + 过期后一键恢复测试
-  assert.strictEqual(lib.SESSION_RECOVERY_URL, "x-safari-https://h5.m.taobao.com/mlapp/olist.html");
+  assert.strictEqual(lib.SESSION_RECOVERY_URL, "https://h5.m.taobao.com/mlapp/olist.html");
   assert.strictEqual(lib.SESSION_RECOVERY_FALLBACK_URL, "https://h5.m.taobao.com/mlapp/olist.html");
   notifications.length = 0;
   global.$script = { name: "菜鸟驿站每日待取检测", type: "cron" };
