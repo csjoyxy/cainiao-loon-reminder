@@ -3,7 +3,8 @@
  *
  * 安全设计说明：
  * 1. 零第三方服务器：所有网络请求仅发往官方 https://h5api.m.taobao.com 且强制 node: "DIRECT" 直连。
- * 2. 日常零 MitM 零额外耗电：仅首次配置开启 10 秒抓一次淘宝 H5 Cookie，抓完即可关闭开关与插件 MitM。
+ * 2. 常开静默捕获与保活：MitM 仅挂 4 个淘宝 H5 域名，捕获默认常开且 CK 未变化不打扰（仅首次捕获/过期恢复时通知）；
+ *    配合定时轻量保活吸收 Set-Cookie 延寿，遇风控（RGV587/punish）立即停止不重试轰炸。
  * 3. 本地存储加密隔离：使用插件私有参数 vault_pin 派生随机存储键名并加密 Cookie（优先 AES-256-GCM，兼容流式混淆），
  *    防止 Loon 内其他第三方脚本跨脚本遍历 $persistentStore 偷取凭证。
  */
@@ -18,6 +19,9 @@ const UA =
 
 const API_PDS_LIST = "mtop.cainiao.lpc.packageservice.queryPdsPackageDataList";
 const NEED_DYN_INFO = "{'needFindTemporality':true,'needAppointment':true}";
+// 默认优先尝试淘宝 iOS App URL Scheme 打开内嵌 H5（待真机验证是否走 Loon MitM；不可用时改用下方 HTTPS 兜底）
+const SESSION_RECOVERY_URL = "taobao://h5.m.taobao.com/mlapp/olist.html";
+const SESSION_RECOVERY_FALLBACK_URL = "https://h5.m.taobao.com/mlapp/olist.html";
 const RETRY_MARKERS = ["TOKEN_EMPTY", "TOKEN_EXPIRED", "TOKEN_EXOIRED", "ILLEGAL_ACCESS"];
 const SESSION_EXPIRED_MARKERS = [
   "SESSION_EXPIRED",
@@ -26,7 +30,7 @@ const SESSION_EXPIRED_MARKERS = [
   "USER_NOT_LOGIN",
   "NEED_LOGIN",
 ];
-const RISK_MARKERS = ["RGV587_ERROR", "TRAFFIC_LIMIT", "FAIL_BIZ_SYS_LIMIT"];
+const RISK_MARKERS = ["RGV587", "RGV587_ERROR", "TRAFFIC_LIMIT", "FAIL_BIZ_SYS_LIMIT"];
 const DONE_STATUS = new Set(["SIGN", "CANCEL", "REJECT", "RETURN", "LOST"]);
 const MAX_PAGES = 5;
 
@@ -483,8 +487,12 @@ function parseConfig(rawArg) {
     return def;
   };
 
+  const disableCapture = toBool(obj.disable_capture, false);
+
   return {
-    captureCookie: toBool(obj.capture_cookie, false),
+    // 存量用户已保存的 capture_cookie=false 不再生效；仅显式 disable_capture=true 才停用捕获
+    disableCapture: disableCapture,
+    captureCookie: !disableCapture,
     notifyEmpty: toBool(obj.notify_empty, false),
     openTarget: String(obj.open_target || "cainiao://desktop/station_code").trim(),
     vaultPin: String(obj.vault_pin || "cn-local-v1").trim() || "cn-local-v1",
@@ -493,10 +501,84 @@ function parseConfig(rawArg) {
 }
 
 function isManualTrigger() {
-  if (typeof $script !== "undefined" && $script && typeof $script.name === "string") {
-    if ($script.name.indexOf("立即检测") !== -1) return true;
+  if (typeof $script !== "undefined" && $script) {
+    if (typeof $script.type === "string" && $script.type.toLowerCase() === "generic") {
+      return true;
+    }
+    if (typeof $script.name === "string" && $script.name.indexOf("立即检测") !== -1) {
+      return true;
+    }
   }
   return false;
+}
+
+function isKeepAliveTrigger() {
+  if (isManualTrigger()) return false;
+  if (typeof $script !== "undefined" && $script && typeof $script.name === "string") {
+    const type = typeof $script.type === "string" ? $script.type.toLowerCase() : "";
+    if (type && type !== "cron") return false;
+    if ($script.name.indexOf("保活") !== -1) return true;
+  }
+  return false;
+}
+
+function computeAuthSig(jar) {
+  const j = jar || {};
+  return md5((j.unb || "") + "|" + (j.cookie2 || "") + "|" + (j.sgcookie || ""));
+}
+
+function hasJarChanges(prevJar, nextJar) {
+  const prev = prevJar || {};
+  const next = nextJar || {};
+  const keys = Object.keys(next);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (prev[k] !== next[k]) return true;
+  }
+  return false;
+}
+
+function readMeta(cfg) {
+  if (typeof $persistentStore === "undefined") return {};
+  const { metaKey } = storageKeys(cfg.vaultPin);
+  try {
+    const parsed = JSON.parse($persistentStore.read(metaKey) || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function writeMeta(meta, cfg) {
+  if (typeof $persistentStore === "undefined") return false;
+  const { metaKey } = storageKeys(cfg.vaultPin);
+  return Boolean($persistentStore.write(JSON.stringify(meta || {}), metaKey));
+}
+
+function markSessionExpired(cfg, jar) {
+  const meta = readMeta(cfg);
+  writeMeta(
+    {
+      sig: meta.sig || computeAuthSig(jar),
+      at: Number(meta.at || 0),
+      expired: true,
+      expiredAt: Date.now(),
+    },
+    cfg
+  );
+}
+
+function clearSessionExpired(cfg, jar) {
+  const meta = readMeta(cfg);
+  if (!meta.expired) return;
+  writeMeta(
+    {
+      sig: meta.sig || computeAuthSig(jar),
+      at: Number(meta.at || 0),
+      expired: false,
+    },
+    cfg
+  );
 }
 
 function sendNotification(title, subtitle, content, attach) {
@@ -511,6 +593,12 @@ function sendNotification(title, subtitle, content, attach) {
 
 function handleCaptureRequest(cfg, done) {
   try {
+    // 脚本内恒常捕获，仅当用户显式开启逃生阀 disable_capture=true 时停用（忽略存量 capture_cookie=false）
+    if (cfg && cfg.disableCapture === true) {
+      done({});
+      return;
+    }
+
     const headers = ($request && $request.headers) || {};
     let cookieHeader = "";
     const hKeys = Object.keys(headers);
@@ -533,30 +621,53 @@ function handleCaptureRequest(cfg, done) {
       return;
     }
 
-    const merged = Object.assign({}, readCookieJar({ vaultPin: cfg.vaultPin, manualCookie: "" }), incoming);
-    const saved = writeCookieJar(merged, cfg);
-    const sig = md5((merged.unb || "") + "|" + (merged.cookie2 || "") + "|" + (merged.sgcookie || ""));
-    const { metaKey } = storageKeys(cfg.vaultPin);
+    const prevJar = readCookieJar({ vaultPin: cfg.vaultPin, manualCookie: "" });
+    const hadAuth = isAuthenticatedTaobaoJar(prevJar);
+    const merged = Object.assign({}, prevJar, incoming);
+    const jarChanged = hasJarChanges(prevJar, merged);
+    const sig = computeAuthSig(merged);
+    const lastMeta = readMeta(cfg);
+    const wasExpired = Boolean(lastMeta.expired);
+    const now = Date.now();
 
-    let lastMeta = {};
-    if (typeof $persistentStore !== "undefined") {
-      try {
-        lastMeta = JSON.parse($persistentStore.read(metaKey) || "{}");
-      } catch (_) {}
+    // 过期状态下若浏览器仍发送完全未变化的旧 CK，不视为恢复，等待刷新后的新 CK
+    if (hadAuth && wasExpired && !jarChanged && lastMeta.sig === sig) {
+      done({});
+      return;
     }
 
-    const now = Date.now();
-    if (saved && (lastMeta.sig !== sig || now - Number(lastMeta.at || 0) > 60000)) {
-      if (typeof $persistentStore !== "undefined") {
-        $persistentStore.write(JSON.stringify({ sig: sig, at: now }), metaKey);
-      }
+    // 已有有效 CK 且本次未变化：静默跳过，避免重复写入与打扰
+    if (hadAuth && !wasExpired && !jarChanged) {
+      done({});
+      return;
+    }
+
+    const saved = writeCookieJar(merged, cfg);
+    if (!saved) {
+      done({});
+      return;
+    }
+
+    writeMeta({ sig: sig, at: now, expired: false }, cfg);
+
+    if (!hadAuth) {
       sendNotification(
         "✅ 菜鸟/淘宝登录态捕获成功",
         "账号：" + accountLabelFromJar(merged),
-        "请回到 Loon 插件设置关闭「抓取Cookie临时开关」及插件右上角「MitM」，随后可点「立即检测一次待取快递」验证。",
+        "已加密保存登录态，可直接关闭页面。后续访问淘宝 H5 会静默自动更新，无需关闭 MitM；可点「立即检测一次待取快递」验证。",
         { openUrl: "loon://" }
       );
       console.log("[菜鸟提醒] 已加密保存登录 Cookie（键数：" + Object.keys(merged).length + "）");
+    } else if (wasExpired) {
+      sendNotification(
+        "✅ 菜鸟/淘宝登录态已恢复",
+        "账号：" + accountLabelFromJar(merged),
+        "新 Cookie 已加密保存，可直接关闭页面。后续访问淘宝 H5 会静默自动更新，无需关闭 MitM。",
+        { openUrl: "loon://" }
+      );
+      console.log("[菜鸟提醒] 登录态过期恢复，已加密保存新 Cookie（键数：" + Object.keys(merged).length + "）");
+    } else {
+      console.log("[菜鸟提醒] 静默更新登录 Cookie（键数：" + Object.keys(merged).length + "）");
     }
   } catch (e) {
     console.log("[菜鸟提醒] 捕获 Cookie 异常: " + String(e));
@@ -617,6 +728,28 @@ function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isRiskResponse(ret0, data, response) {
+  const upperRet = String(ret0 || "").toUpperCase();
+  if (RISK_MARKERS.some((m) => upperRet.indexOf(m) !== -1)) {
+    return true;
+  }
+  const lowerData = String(data || "").toLowerCase();
+  if (lowerData.indexOf("punish") !== -1 || lowerData.indexOf("rgv587") !== -1) {
+    return true;
+  }
+  const headers = (response && response.headers) || {};
+  const hKeys = Object.keys(headers);
+  for (let i = 0; i < hKeys.length; i++) {
+    if (hKeys[i].toLowerCase() === "location") {
+      const loc = String(headers[hKeys[i]] || "").toLowerCase();
+      if (loc.indexOf("punish") !== -1 || loc.indexOf("rgv587") !== -1) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 async function callMtop(api, dataObj, jar, cfg, version = "1.0", maxRetries = 4) {
   let jarUpdated = false;
   let lastJson = null;
@@ -642,7 +775,7 @@ async function callMtop(api, dataObj, jar, cfg, version = "1.0", maxRetries = 4)
     try {
       json = JSON.parse(data);
     } catch (_) {
-      if (data && data.indexOf("punish") !== -1) {
+      if (isRiskResponse("", data, response)) {
         return { ok: false, kind: "risk", message: "触发淘宝网关滑块验证（punish）" };
       }
       lastError = "响应非 JSON (HTTP " + ((response && response.status) || "?") + ")";
@@ -658,14 +791,14 @@ async function callMtop(api, dataObj, jar, cfg, version = "1.0", maxRetries = 4)
       if (jarUpdated && !cfg.manualCookie) {
         writeCookieJar(jar, cfg);
       }
-      return { ok: true, json: json, ret0: ret0 };
+      return { ok: true, json: json, ret0: ret0, jarUpdated: jarUpdated };
     }
 
     if (SESSION_EXPIRED_MARKERS.some((m) => upper.indexOf(m) !== -1)) {
       return { ok: false, kind: "session_expired", message: ret0 };
     }
 
-    if (RISK_MARKERS.some((m) => upper.indexOf(m) !== -1) || data.slice(0, 300).indexOf("punish") !== -1) {
+    if (isRiskResponse(ret0, data, response)) {
       return { ok: false, kind: "risk", message: ret0 || "触发接口风控限流" };
     }
 
@@ -891,6 +1024,54 @@ function formatPendingNotification(pending, transitCount, cfg) {
 
 // ───────────────────────── 4. 定时 / 手动查询主流程 ─────────────────────────
 
+async function runKeepAlive(cfg, done) {
+  const jar = readCookieJar(cfg);
+  if (!isAuthenticatedTaobaoJar(jar)) {
+    console.log("[菜鸟提醒] 保活跳过：尚未配置有效登录态");
+    done({ title: "保活跳过", content: "尚未配置有效登录态" });
+    return;
+  }
+
+  // 复用已验证的包裹查询接口（最小分页 pageSize=1），最多 2 次（仅允许令牌续期 1 次，遇风控/过期立即停）
+  const res = await callMtop(
+    API_PDS_LIST,
+    {
+      pageSize: 1,
+      currentPage: 1,
+      needTemporality: false,
+      needDynInfo: NEED_DYN_INFO,
+    },
+    jar,
+    cfg,
+    "1.0",
+    2
+  );
+
+  if (res.ok) {
+    clearSessionExpired(cfg, jar);
+    const note = res.jarUpdated ? "已吸收并回写新 Cookie" : "Cookie 无变化";
+    console.log("[菜鸟提醒] 定时保活成功（" + note + "）");
+    done({ title: "保活成功", content: note });
+    return;
+  }
+
+  if (res.kind === "risk") {
+    console.log("[菜鸟提醒] 定时保活命中风控，已立即停止: " + res.message);
+    done({ title: "保活风控停手", content: res.message });
+    return;
+  }
+
+  if (res.kind === "session_expired") {
+    markSessionExpired(cfg, jar);
+    console.log("[菜鸟提醒] 定时保活检测到登录态过期，已标记待恢复: " + res.message);
+    done({ title: "保活登录态过期", content: res.message });
+    return;
+  }
+
+  console.log("[菜鸟提醒] 定时保活异常（已静默退出）: " + res.message);
+  done({ title: "保活异常", content: res.message });
+}
+
 async function runDailyCheck(cfg, done) {
   const manual = isManualTrigger();
   const jar = readCookieJar(cfg);
@@ -898,9 +1079,9 @@ async function runDailyCheck(cfg, done) {
   if (!isAuthenticatedTaobaoJar(jar)) {
     sendNotification(
       "⚠️ 菜鸟提醒尚未配置登录态",
-      "缺少有效的淘宝/菜鸟 Cookie",
-      "请在 Loon 插件设置中开启「抓取Cookie临时开关」与插件 MitM，用 Safari 登录一次 h5.m.taobao.com。",
-      { openUrl: "https://h5.m.taobao.com/mlapp/olist.html" }
+      "点此打开淘宝 H5 自动捕获 Cookie",
+      "请确保插件右上角「启用 MitM」已开启且未开启停用捕获开关，点开页面登录并等加载完成即可关闭。",
+      { openUrl: SESSION_RECOVERY_URL }
     );
     done({ title: "未登录", content: "请先抓取或填写淘宝 Cookie" });
     return;
@@ -922,18 +1103,19 @@ async function runDailyCheck(cfg, done) {
 
     if (!res.ok) {
       if (res.kind === "session_expired") {
+        markSessionExpired(cfg, jar);
         sendNotification(
           "⚠️ 菜鸟/淘宝登录态已过期",
-          "需要重新刷新一次 Cookie",
-          "请打开 Loon 临时开启抓 Cookie 开关，用 Safari 访问 h5.m.taobao.com 重新登录一次即可恢复。",
-          { openUrl: "https://h5.m.taobao.com/mlapp/olist.html" }
+          "点此一键打开淘宝 H5 刷新 Cookie",
+          "点开页面等待加载完成即可关闭，常开捕获会自动静默保存新 Cookie，无需手动开关 MitM。",
+          { openUrl: SESSION_RECOVERY_URL }
         );
       } else if (res.kind === "risk") {
         sendNotification(
           "⚠️ 菜鸟查询遇到风控验证",
           res.message,
-          "请用 Safari 打开一次 h5.m.taobao.com 浏览订单完成正常访问后再试。",
-          { openUrl: "https://h5.m.taobao.com/mlapp/olist.html" }
+          "已立即停止请求。点开页面完成正常浏览或滑块验证后等待加载完成即可关闭。",
+          { openUrl: SESSION_RECOVERY_URL }
         );
       } else if (manual) {
         sendNotification("⚠️ 菜鸟查询失败", res.message, "请检查当前网络连接后重试。");
@@ -942,6 +1124,10 @@ async function runDailyCheck(cfg, done) {
       }
       done({ title: "查询异常", content: res.message });
       return;
+    }
+
+    if (page === 1) {
+      clearSessionExpired(cfg, jar);
     }
 
     const list = extractPackagesArray(res.json);
@@ -999,6 +1185,11 @@ function main() {
 
   if (typeof $request !== "undefined" && $request && $request.url) {
     handleCaptureRequest(cfg, safeDone);
+  } else if (isKeepAliveTrigger()) {
+    runKeepAlive(cfg, safeDone).catch((err) => {
+      console.log("[菜鸟提醒] 保活未捕获异常: " + String(err));
+      safeDone({ title: "保活异常", content: String(err) });
+    });
   } else {
     runDailyCheck(cfg, safeDone).catch((err) => {
       console.log("[菜鸟提醒] 未捕获异常: " + String(err));
@@ -1011,6 +1202,8 @@ if (typeof $done === "function") {
   main();
 } else if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    SESSION_RECOVERY_URL,
+    SESSION_RECOVERY_FALLBACK_URL,
     md5,
     encryptText,
     decryptText,
@@ -1019,10 +1212,15 @@ if (typeof $done === "function") {
     splitSetCookieHeader,
     absorbSetCookiesFromHeaders,
     isAuthenticatedTaobaoJar,
+    isManualTrigger,
+    isKeepAliveTrigger,
+    isRiskResponse,
+    readMeta,
     buildMtopUrl,
     classifyPackages,
     formatPendingNotification,
     parseConfig,
+    runKeepAlive,
     runDailyCheck,
     handleCaptureRequest,
   };
