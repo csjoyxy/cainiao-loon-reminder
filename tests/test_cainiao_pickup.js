@@ -244,6 +244,240 @@ async function runTests() {
   assert(notifications[0].title.includes("今日暂无待取快递"));
   console.log("✓ Silent cron vs verbose manual trigger behavior passed");
 
+  // 6. 常开静默捕获去重、存量 false 兼容 & 过期恢复通知测试
+  const defaultCfg = lib.parseConfig({});
+  assert.strictEqual(defaultCfg.disableCapture, false, "disable_capture should default to false");
+  assert.strictEqual(defaultCfg.captureCookie, true, "captureCookie should default to true");
+
+  // 6a. 存量用户已保存 capture_cookie=false 时，仍应恒常捕获（不被旧参数阻断）
+  notifications.length = 0;
+  const legacyFalseCfg = lib.parseConfig({
+    capture_cookie: false,
+    vault_pin: "unit-test-pin-legacy-false",
+  });
+  assert.strictEqual(legacyFalseCfg.disableCapture, false, "Legacy capture_cookie=false must not disable capture");
+  global.$request = {
+    url: "https://h5.m.taobao.com/mlapp/olist.html",
+    headers: { Cookie: "unb=77777; cookie2=ck_legacy_ok; tracknick=legacy_user" },
+  };
+  lib.handleCaptureRequest(legacyFalseCfg, () => {});
+  assert.strictEqual(notifications.length, 1, "Legacy capture_cookie=false should still capture and notify on first auth");
+  assert(notifications[0].title.includes("捕获成功"));
+
+  // 6b. 仅当显式开启逃生阀 disable_capture=true 时才停用捕获
+  notifications.length = 0;
+  const disabledCfg = lib.parseConfig({
+    disable_capture: true,
+    vault_pin: "unit-test-pin-disabled",
+  });
+  assert.strictEqual(disabledCfg.disableCapture, true);
+  global.$request = {
+    url: "https://h5.m.taobao.com/mlapp/olist.html",
+    headers: { Cookie: "unb=99999; cookie2=ck_disabled; tracknick=bob" },
+  };
+  lib.handleCaptureRequest(disabledCfg, () => {});
+  assert.strictEqual(notifications.length, 0, "Explicit disable_capture=true should skip capture and not notify");
+
+  // 6c. 已有有效 CK 时：相同 CK 与更新 CK 均静默，不弹通知（即使超过 60s）
+  const silentCfg = lib.parseConfig({
+    vault_pin: "unit-test-pin-silent",
+  });
+  global.$request = {
+    url: "https://h5.m.taobao.com/mlapp/olist.html",
+    headers: { Cookie: "unb=220011; cookie2=ck_v1; sgcookie=sg_v1; _m_h5_tk=tk1_100" },
+  };
+  lib.handleCaptureRequest(silentCfg, () => {});
+  assert.strictEqual(notifications.length, 1, "First capture (from empty) should notify once");
+  assert(notifications[0].title.includes("捕获成功"));
+
+  // 同 CK 再触发 -> 静默
+  notifications.length = 0;
+  lib.handleCaptureRequest(silentCfg, () => {});
+  assert.strictEqual(notifications.length, 0, "Unchanged CK should stay silent");
+
+  // 正常状态下 CK 轮换变化 -> 静默保存，不弹通知
+  global.$request = {
+    url: "https://h5api.m.taobao.com/h5/mtop.user.getusersimple/1.0/",
+    headers: { Cookie: "unb=220011; cookie2=ck_v2; sgcookie=sg_v2; _m_h5_tk=tk2_200" },
+  };
+  lib.handleCaptureRequest(silentCfg, () => {});
+  assert.strictEqual(notifications.length, 0, "Routine CK update while active should stay silent");
+
+  // 7. session_expired 通知 openUrl（淘宝 App scheme + HTTPS 兜底常量）与文案断言 + 过期后一键恢复测试
+  assert.strictEqual(lib.SESSION_RECOVERY_URL, "taobao://h5.m.taobao.com/mlapp/olist.html");
+  assert.strictEqual(lib.SESSION_RECOVERY_FALLBACK_URL, "https://h5.m.taobao.com/mlapp/olist.html");
+  notifications.length = 0;
+  global.$script = { name: "菜鸟驿站每日待取检测", type: "cron" };
+  global.$httpClient.get = (opts, cb) => {
+    cb(
+      null,
+      { status: 200, headers: {} },
+      JSON.stringify({ ret: ["FAIL_SYS_SESSION_EXPIRED::Session过期"] })
+    );
+  };
+  await new Promise((resolve) => lib.runDailyCheck(silentCfg, resolve));
+  assert.strictEqual(notifications.length, 1, "session_expired should send 1 notification");
+  assert(notifications[0].title.includes("已过期"));
+  assert.strictEqual(notifications[0].attach.openUrl, lib.SESSION_RECOVERY_URL);
+  assert(notifications[0].content.includes("加载完成"));
+  assert(notifications[0].content.includes("关闭"));
+  assert.strictEqual(lib.readMeta(silentCfg).expired, true, "session_expired should mark meta.expired=true");
+
+  // 7b. 过期状态下若仍发送完全未变化的旧 CK -> 不误报恢复
+  notifications.length = 0;
+  global.$request = {
+    url: "https://h5.m.taobao.com/mlapp/olist.html",
+    headers: { Cookie: "unb=220011; cookie2=ck_v2; sgcookie=sg_v2; _m_h5_tk=tk2_200" },
+  };
+  lib.handleCaptureRequest(silentCfg, () => {});
+  assert.strictEqual(notifications.length, 0, "Unchanged expired CK should not trigger recovery notification");
+  assert.strictEqual(lib.readMeta(silentCfg).expired, true);
+
+  // 7c. 过期状态下收到新 CK -> 清除 expired 并弹 1 次恢复通知，随后再次同 CK 静默
+  global.$request = {
+    url: "https://h5.m.taobao.com/mlapp/olist.html",
+    headers: { Cookie: "unb=220011; cookie2=ck_v3_fresh; sgcookie=sg_v3_fresh; _m_h5_tk=tk3_300" },
+  };
+  lib.handleCaptureRequest(silentCfg, () => {});
+  assert.strictEqual(notifications.length, 1, "Fresh CK after expiry should notify once");
+  assert(notifications[0].title.includes("已恢复"));
+  assert.strictEqual(lib.readMeta(silentCfg).expired, false);
+
+  lib.handleCaptureRequest(silentCfg, () => {});
+  assert.strictEqual(notifications.length, 1, "Second capture after recovery should stay silent");
+  delete global.$request;
+  console.log("✓ Silent capture dedup, session_expired openUrl & recovery notification passed");
+
+  // 8. 定时保活触发判定（手动触发不得在保活时段误判）+ 延寿 + 风控停手测试
+  notifications.length = 0;
+
+  // 8.0 触发判定矩阵（与当前墙钟时间无关，手动 generic 永不误判为保活）
+  global.$script = { name: "菜鸟登录态定时保活", type: "cron" };
+  assert.strictEqual(lib.isKeepAliveTrigger(), true, "Cron keep-alive script must match isKeepAliveTrigger");
+  assert.strictEqual(lib.isManualTrigger(), false);
+
+  global.$script = { name: "立即检测一次待取快递", type: "generic" };
+  assert.strictEqual(lib.isManualTrigger(), true, "Generic manual trigger must match isManualTrigger");
+  assert.strictEqual(lib.isKeepAliveTrigger(), false, "Manual generic run must never be misclassified as keep-alive");
+
+  global.$script = { name: "菜鸟登录态定时保活", type: "generic" };
+  assert.strictEqual(lib.isManualTrigger(), true, "Any generic type must be treated as manual");
+  assert.strictEqual(lib.isKeepAliveTrigger(), false, "Generic type must not trigger keep-alive even if name has 保活");
+
+  global.$script = { name: "菜鸟驿站每日待取检测", type: "cron" };
+  assert.strictEqual(lib.isKeepAliveTrigger(), false);
+  assert.strictEqual(lib.isManualTrigger(), false);
+
+  global.$script = { name: "菜鸟登录态定时保活", type: "cron" };
+
+  // 8a. 正常保活：最小分页 pageSize=1，吸收 Set-Cookie 并静默回写
+  let keepAliveCalls = 0;
+  global.$httpClient.get = (opts, cb) => {
+    keepAliveCalls++;
+    const u = new URL(opts.url);
+    const dataObj = JSON.parse(u.searchParams.get("data"));
+    assert.strictEqual(dataObj.pageSize, 1);
+    assert.strictEqual(dataObj.currentPage, 1);
+    cb(
+      null,
+      {
+        status: 200,
+        headers: {
+          "Set-Cookie": "_m_h5_tk=keepaliveTk_999; Path=/, _m_h5_tk_enc=keepaliveEnc; Path=/",
+        },
+      },
+      JSON.stringify({ ret: ["SUCCESS::调用成功"], data: { totalPage: 1, packages: [] } })
+    );
+  };
+  const kaOk = await new Promise((resolve) => lib.runKeepAlive(silentCfg, resolve));
+  assert.strictEqual(keepAliveCalls, 1);
+  assert.strictEqual(kaOk.title, "保活成功");
+  assert.strictEqual(notifications.length, 0, "Keep-alive success must stay silent");
+
+  // 验证回写生效：下次请求携带新 _m_h5_tk
+  let seenCookie = "";
+  global.$httpClient.get = (opts, cb) => {
+    seenCookie = opts.headers.Cookie || "";
+    cb(null, { status: 200, headers: {} }, JSON.stringify({ ret: ["SUCCESS::调用成功"], data: { packages: [] } }));
+  };
+  await new Promise((resolve) => lib.runKeepAlive(silentCfg, resolve));
+  assert(seenCookie.includes("_m_h5_tk=keepaliveTk_999"), "Keep-alive should persist refreshed Set-Cookie");
+
+  // 8b. 命中 RGV587 风控：立即停手（仅 1 次请求，不重试，不发通知）
+  keepAliveCalls = 0;
+  global.$httpClient.get = (opts, cb) => {
+    keepAliveCalls++;
+    cb(
+      null,
+      { status: 200, headers: {} },
+      JSON.stringify({ ret: ["RGV587_ERROR::RGV587_ERROR::哎哟喂,被挤爆啦,请稍后重试"] })
+    );
+  };
+  const kaRisk1 = await new Promise((resolve) => lib.runKeepAlive(silentCfg, resolve));
+  assert.strictEqual(keepAliveCalls, 1, "RGV587 must stop immediately without retry");
+  assert.strictEqual(kaRisk1.title, "保活风控停手");
+  assert.strictEqual(notifications.length, 0);
+
+  // 8c. JSON 体中 punish 出现在 >300 字符之后：同样立即停手
+  keepAliveCalls = 0;
+  const padding = "x".repeat(400);
+  global.$httpClient.get = (opts, cb) => {
+    keepAliveCalls++;
+    cb(
+      null,
+      { status: 200, headers: {} },
+      JSON.stringify({
+        ret: ["FAIL_SYS_USER_VALIDATE::验证"],
+        data: { pad: padding, url: "https://h5api.m.taobao.com/h5/_____tmd_____/punish?x5secdata=abc" },
+      })
+    );
+  };
+  const kaRisk2 = await new Promise((resolve) => lib.runKeepAlive(silentCfg, resolve));
+  assert.strictEqual(keepAliveCalls, 1, "Late punish URL in JSON must stop immediately without retry");
+  assert.strictEqual(kaRisk2.title, "保活风控停手");
+  assert.strictEqual(notifications.length, 0);
+
+  // 8d. 非 JSON HTML punish 页面：同样立即停手
+  keepAliveCalls = 0;
+  global.$httpClient.get = (opts, cb) => {
+    keepAliveCalls++;
+    cb(null, { status: 200, headers: {} }, "<html><body>punish slider required</body></html>");
+  };
+  const kaRisk3 = await new Promise((resolve) => lib.runKeepAlive(silentCfg, resolve));
+  assert.strictEqual(keepAliveCalls, 1, "HTML punish response must stop immediately without retry");
+  assert.strictEqual(kaRisk3.title, "保活风控停手");
+  assert.strictEqual(notifications.length, 0);
+
+  // 8e. 保活遇到 session_expired：立即停手并标记 expired=true，不发打扰通知
+  keepAliveCalls = 0;
+  global.$httpClient.get = (opts, cb) => {
+    keepAliveCalls++;
+    cb(null, { status: 200, headers: {} }, JSON.stringify({ ret: ["FAIL_SYS_SESSION_EXPIRED::过期"] }));
+  };
+  const kaExp = await new Promise((resolve) => lib.runKeepAlive(silentCfg, resolve));
+  assert.strictEqual(keepAliveCalls, 1);
+  assert.strictEqual(kaExp.title, "保活登录态过期");
+  assert.strictEqual(lib.readMeta(silentCfg).expired, true);
+  assert.strictEqual(notifications.length, 0);
+
+  // 8f. manual_cookie 优先逻辑不变（保活期间不覆盖 vault）
+  const manualCfg = lib.parseConfig({
+    vault_pin: "unit-test-pin-silent",
+    manual_cookie: "unb=88888; cookie2=manual_ck2; _m_h5_tk=manual_tk_1",
+  });
+  let manualSeenCookie = "";
+  global.$httpClient.get = (opts, cb) => {
+    manualSeenCookie = opts.headers.Cookie || "";
+    cb(
+      null,
+      { status: 200, headers: { "Set-Cookie": "_m_h5_tk=shouldNotOverwriteVault_2; Path=/" } },
+      JSON.stringify({ ret: ["SUCCESS::调用成功"], data: { packages: [] } })
+    );
+  };
+  await new Promise((resolve) => lib.runKeepAlive(manualCfg, resolve));
+  assert(manualSeenCookie.includes("cookie2=manual_ck2"), "manual_cookie must take precedence");
+  console.log("✓ Keep-alive Set-Cookie refresh, risk immediate-stop (RGV587/punish) & manual_cookie precedence passed");
+
   console.log("\nALL TESTS PASSED!");
 }
 
